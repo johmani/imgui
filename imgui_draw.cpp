@@ -423,6 +423,1055 @@ void ImDrawListSharedData::SetCircleTessellationMaxError(float max_error)
     ArcFastRadiusCutoff = IM_DRAWLIST_CIRCLE_AUTO_SEGMENT_CALC_R(IM_DRAWLIST_ARCFAST_SAMPLE_MAX, CircleTessellationMaxError);
 }
 
+//-----------------------------------------------------------------------------
+// [SECTION] Arabic and bidirectional text
+//-----------------------------------------------------------------------------
+// Dear ImGui does no text shaping: Arabic would be drawn as isolated letters in left-to-right order.
+// This section adds, for text that contains Arabic:
+//   - Contextual letter forms (isolated/final/initial/medial) and the lam-alef ligatures.
+//   - Tashkeel (diacritics), drawn as zero-advance overlays centered on their letter.
+//   - Bidirectional reordering (a compact version of the Unicode bidi algorithm) and RTL aware word-wrapping.
+//   - Caret movement, hit-testing and selection rectangles for InputText on bidirectional lines.
+// Pipeline, all on scratch buffers stored in ImDrawListSharedData::TextBidi:
+//   UTF-8 -> ImArabicJoin() -> ImBidiResolveLevels() -> ImArabicLayout() -> ImArabicReorderLine() -> draw / measure / caret
+// It is reached through two hooks: ImFont::RenderText() (drawing) and ImFont::CalcTextSizeA() (measuring).
+// Text without Arabic is left alone and costs one pass over the string to find that out.
+
+typedef int ImArabicJoining;
+enum ImArabicJoining_
+{
+    ImArabicJoining_NonJoining,         // Never connects to its neighbours (hamza)
+    ImArabicJoining_RightJoining,       // Connects to the letter before it only (alef, dal, ra, waw...)
+    ImArabicJoining_DualJoining,        // Connects on both sides (most letters)
+};
+
+// Presentation forms of a letter are stored consecutively, in this order, starting at ImArabicLetter::Isolated
+typedef int ImArabicForm;
+enum ImArabicForm_
+{
+    ImArabicForm_Isolated,
+    ImArabicForm_Final,
+    ImArabicForm_Initial,
+    ImArabicForm_Medial,
+};
+
+enum ImArabicCodepoint_
+{
+    ImArabicCodepoint_BlockFirst                    = 0x0600,   // Text with any code point of the Arabic block takes the shaping path
+    ImArabicCodepoint_BlockLast                     = 0x06FF,
+    ImArabicCodepoint_Comma                         = 0x060C,
+    ImArabicCodepoint_AlefWithMaddaAbove            = 0x0622,
+    ImArabicCodepoint_AlefWithHamzaAbove            = 0x0623,
+    ImArabicCodepoint_AlefWithHamzaBelow            = 0x0625,
+    ImArabicCodepoint_Alef                          = 0x0627,
+    ImArabicCodepoint_Tatweel                       = 0x0640,   // Connects both sides but has no presentation forms
+    ImArabicCodepoint_Lam                           = 0x0644,
+    ImArabicCodepoint_Shadda                        = 0x0651,
+    ImArabicCodepoint_PercentSign                   = 0x066A,
+    ImArabicCodepoint_DecimalSeparator              = 0x066B,
+    ImArabicCodepoint_ThousandsSeparator            = 0x066C,
+    ImArabicCodepoint_LamAlefMaddaAboveIsolated     = 0xFEF5,   // Lam-alef ligatures, the final form is at +ImArabicForm_Final
+    ImArabicCodepoint_LamAlefHamzaAboveIsolated     = 0xFEF7,
+    ImArabicCodepoint_LamAlefHamzaBelowIsolated     = 0xFEF9,
+    ImArabicCodepoint_LamAlefIsolated               = 0xFEFB,
+};
+
+struct ImWcharRange { ImWchar First, Last; };
+
+struct ImArabicLetter
+{
+    ImWchar         Codepoint;
+    ImWchar         Isolated;           // Presentation form B code point of the isolated form
+    ImArabicJoining Joining;
+};
+
+// Generated from the Unicode Character Database (decomposition data of the presentation forms). Sorted by code point, we binary search it.
+static const ImArabicLetter GImArabicLetters[] =
+{
+    { 0x0621, 0xFE80, ImArabicJoining_NonJoining }, // Hamza
+    { 0x0622, 0xFE81, ImArabicJoining_RightJoining }, // Alef With Madda Above
+    { 0x0623, 0xFE83, ImArabicJoining_RightJoining }, // Alef With Hamza Above
+    { 0x0624, 0xFE85, ImArabicJoining_RightJoining }, // Waw With Hamza Above
+    { 0x0625, 0xFE87, ImArabicJoining_RightJoining }, // Alef With Hamza Below
+    { 0x0626, 0xFE89, ImArabicJoining_DualJoining }, // Yeh With Hamza Above
+    { 0x0627, 0xFE8D, ImArabicJoining_RightJoining }, // Alef
+    { 0x0628, 0xFE8F, ImArabicJoining_DualJoining }, // Beh
+    { 0x0629, 0xFE93, ImArabicJoining_RightJoining }, // Teh Marbuta
+    { 0x062A, 0xFE95, ImArabicJoining_DualJoining }, // Teh
+    { 0x062B, 0xFE99, ImArabicJoining_DualJoining }, // Theh
+    { 0x062C, 0xFE9D, ImArabicJoining_DualJoining }, // Jeem
+    { 0x062D, 0xFEA1, ImArabicJoining_DualJoining }, // Hah
+    { 0x062E, 0xFEA5, ImArabicJoining_DualJoining }, // Khah
+    { 0x062F, 0xFEA9, ImArabicJoining_RightJoining }, // Dal
+    { 0x0630, 0xFEAB, ImArabicJoining_RightJoining }, // Thal
+    { 0x0631, 0xFEAD, ImArabicJoining_RightJoining }, // Reh
+    { 0x0632, 0xFEAF, ImArabicJoining_RightJoining }, // Zain
+    { 0x0633, 0xFEB1, ImArabicJoining_DualJoining }, // Seen
+    { 0x0634, 0xFEB5, ImArabicJoining_DualJoining }, // Sheen
+    { 0x0635, 0xFEB9, ImArabicJoining_DualJoining }, // Sad
+    { 0x0636, 0xFEBD, ImArabicJoining_DualJoining }, // Dad
+    { 0x0637, 0xFEC1, ImArabicJoining_DualJoining }, // Tah
+    { 0x0638, 0xFEC5, ImArabicJoining_DualJoining }, // Zah
+    { 0x0639, 0xFEC9, ImArabicJoining_DualJoining }, // Ain
+    { 0x063A, 0xFECD, ImArabicJoining_DualJoining }, // Ghain
+    { 0x0640, 0x0640, ImArabicJoining_DualJoining }, // Tatweel (kashida): joins both sides, has no presentation forms of its own
+    { 0x0641, 0xFED1, ImArabicJoining_DualJoining }, // Feh
+    { 0x0642, 0xFED5, ImArabicJoining_DualJoining }, // Qaf
+    { 0x0643, 0xFED9, ImArabicJoining_DualJoining }, // Kaf
+    { 0x0644, 0xFEDD, ImArabicJoining_DualJoining }, // Lam
+    { 0x0645, 0xFEE1, ImArabicJoining_DualJoining }, // Meem
+    { 0x0646, 0xFEE5, ImArabicJoining_DualJoining }, // Noon
+    { 0x0647, 0xFEE9, ImArabicJoining_DualJoining }, // Heh
+    { 0x0648, 0xFEED, ImArabicJoining_RightJoining }, // Waw
+    { 0x0649, 0xFEEF, ImArabicJoining_RightJoining }, // Alef Maksura
+    { 0x064A, 0xFEF1, ImArabicJoining_DualJoining }, // Yeh
+    { 0x0671, 0xFB50, ImArabicJoining_RightJoining }, // Alef Wasla
+    { 0x0677, 0xFBDD, ImArabicJoining_NonJoining }, // U With Hamza Above
+    { 0x0679, 0xFB66, ImArabicJoining_DualJoining }, // Tteh
+    { 0x067A, 0xFB5E, ImArabicJoining_DualJoining }, // Tteheh
+    { 0x067B, 0xFB52, ImArabicJoining_DualJoining }, // Beeh
+    { 0x067E, 0xFB56, ImArabicJoining_DualJoining }, // Peh
+    { 0x067F, 0xFB62, ImArabicJoining_DualJoining }, // Teheh
+    { 0x0680, 0xFB5A, ImArabicJoining_DualJoining }, // Beheh
+    { 0x0683, 0xFB76, ImArabicJoining_DualJoining }, // Nyeh
+    { 0x0684, 0xFB72, ImArabicJoining_DualJoining }, // Dyeh
+    { 0x0686, 0xFB7A, ImArabicJoining_DualJoining }, // Tcheh
+    { 0x0687, 0xFB7E, ImArabicJoining_DualJoining }, // Tcheheh
+    { 0x0688, 0xFB88, ImArabicJoining_RightJoining }, // Ddal
+    { 0x068C, 0xFB84, ImArabicJoining_RightJoining }, // Dahal
+    { 0x068D, 0xFB82, ImArabicJoining_RightJoining }, // Ddahal
+    { 0x068E, 0xFB86, ImArabicJoining_RightJoining }, // Dul
+    { 0x0691, 0xFB8C, ImArabicJoining_RightJoining }, // Rreh
+    { 0x0698, 0xFB8A, ImArabicJoining_RightJoining }, // Jeh
+    { 0x06A4, 0xFB6A, ImArabicJoining_DualJoining }, // Veh
+    { 0x06A6, 0xFB6E, ImArabicJoining_DualJoining }, // Peheh
+    { 0x06A9, 0xFB8E, ImArabicJoining_DualJoining }, // Keheh
+    { 0x06AD, 0xFBD3, ImArabicJoining_DualJoining }, // Ng
+    { 0x06AF, 0xFB92, ImArabicJoining_DualJoining }, // Gaf
+    { 0x06B1, 0xFB9A, ImArabicJoining_DualJoining }, // Ngoeh
+    { 0x06B3, 0xFB96, ImArabicJoining_DualJoining }, // Gueh
+    { 0x06BA, 0xFB9E, ImArabicJoining_RightJoining }, // Noon Ghunna
+    { 0x06BB, 0xFBA0, ImArabicJoining_DualJoining }, // Rnoon
+    { 0x06BE, 0xFBAA, ImArabicJoining_DualJoining }, // Heh Doachashmee
+    { 0x06C0, 0xFBA4, ImArabicJoining_RightJoining }, // Heh With Yeh Above
+    { 0x06C1, 0xFBA6, ImArabicJoining_DualJoining }, // Heh Goal
+    { 0x06C5, 0xFBE0, ImArabicJoining_RightJoining }, // Kirghiz Oe
+    { 0x06C6, 0xFBD9, ImArabicJoining_RightJoining }, // Oe
+    { 0x06C7, 0xFBD7, ImArabicJoining_RightJoining }, // U
+    { 0x06C8, 0xFBDB, ImArabicJoining_RightJoining }, // Yu
+    { 0x06C9, 0xFBE2, ImArabicJoining_RightJoining }, // Kirghiz Yu
+    { 0x06CB, 0xFBDE, ImArabicJoining_RightJoining }, // Ve
+    { 0x06CC, 0xFBFC, ImArabicJoining_DualJoining }, // Farsi Yeh
+    { 0x06D0, 0xFBE4, ImArabicJoining_DualJoining }, // E
+    { 0x06D2, 0xFBAE, ImArabicJoining_RightJoining }, // Yeh Barree
+    { 0x06D3, 0xFBB0, ImArabicJoining_RightJoining }, // Yeh Barree With Hamza Above
+};
+
+struct ImArabicLamAlef { ImWchar Alef; ImWchar Isolated; };
+static const ImArabicLamAlef GImArabicLamAlefLigatures[] =
+{
+    { ImArabicCodepoint_AlefWithMaddaAbove, ImArabicCodepoint_LamAlefMaddaAboveIsolated },
+    { ImArabicCodepoint_AlefWithHamzaAbove, ImArabicCodepoint_LamAlefHamzaAboveIsolated },
+    { ImArabicCodepoint_AlefWithHamzaBelow, ImArabicCodepoint_LamAlefHamzaBelowIsolated },
+    { ImArabicCodepoint_Alef,               ImArabicCodepoint_LamAlefIsolated },
+};
+
+// Tashkeel and other combining marks. They have no advance, we draw them on top of (or below) the letter in front of them.
+static const ImWcharRange GImArabicMarks[] =
+{
+    { 0x064B, 0x065F },     // Fathatan ... Wavy hamza below
+    { 0x0670, 0x0670 },     // Superscript alef
+    { 0x06D6, 0x06DC },     // Quranic annotation signs
+    { 0x06DF, 0x06E4 },
+    { 0x06E7, 0x06E8 },
+    { 0x06EA, 0x06ED },
+};
+// The marks that sit below the letter: kasratan, kasra, hamza below, subscript alef, wavy hamza below, small low seen/stop/meem
+static const ImWchar GImArabicMarksBelow[] = { 0x064D, 0x0650, 0x0655, 0x0656, 0x065F, 0x06E3, 0x06EA, 0x06ED };
+
+// Bidirectional classes (a subset of the Unicode ones, enough for Arabic UI text)
+typedef int ImBidiClass;
+enum ImBidiClass_
+{
+    ImBidiClass_Neutral,                // Spaces, punctuation, symbols: take the direction of what surrounds them
+    ImBidiClass_Left,                   // Latin and most other scripts
+    ImBidiClass_Right,                  // Arabic letters and marks
+    ImBidiClass_EuropeanNumber,         // 0-9
+    ImBidiClass_ArabicNumber,           // Arabic-Indic digits
+};
+
+// Embedding levels: odd = right-to-left, even = left-to-right. Level 2 is left-to-right text or numbers inside a right-to-left run.
+typedef ImU8 ImBidiLevel;
+enum ImBidiLevel_
+{
+    ImBidiLevel_LeftToRight         = 0,
+    ImBidiLevel_RightToLeft         = 1,
+    ImBidiLevel_EmbeddedLeftToRight = 2,
+};
+static bool ImBidiLevelIsRtl(ImBidiLevel level) { return (level & 1) != 0; }
+
+// First match wins, so the exceptions come before the ranges they punch holes in.
+struct ImBidiClassRange { ImWchar First, Last; ImBidiClass Class; };
+static const ImBidiClassRange GImBidiClassRanges[] =
+{
+    { '0',    '9',    ImBidiClass_EuropeanNumber },
+    { 0x00B2, 0x00B3, ImBidiClass_EuropeanNumber },     // Superscript two, three
+    { 0x00B9, 0x00B9, ImBidiClass_EuropeanNumber },     // Superscript one
+    { 0x06F0, 0x06F9, ImBidiClass_EuropeanNumber },     // Extended Arabic-Indic digits (Persian/Urdu): numbers like European ones
+    { 0x0660, 0x0669, ImBidiClass_ArabicNumber },
+    { ImArabicCodepoint_DecimalSeparator, ImArabicCodepoint_ThousandsSeparator, ImBidiClass_ArabicNumber },
+    { ImArabicCodepoint_Comma,       ImArabicCodepoint_Comma,       ImBidiClass_Neutral },
+    { ImArabicCodepoint_PercentSign, ImArabicCodepoint_PercentSign, ImBidiClass_Neutral },
+    { 0x0590, 0x08FF, ImBidiClass_Right },              // Hebrew, Arabic, Syriac, Thaana, Arabic Supplement/Extended
+    { 0xFB1D, 0xFDFF, ImBidiClass_Right },              // Hebrew and Arabic presentation forms A
+    { 0xFE70, 0xFEFF, ImBidiClass_Right },              // Arabic presentation forms B
+    { 'A',    'Z',    ImBidiClass_Left },
+    { 'a',    'z',    ImBidiClass_Left },
+    { 0x00AA, 0x00AA, ImBidiClass_Left },
+    { 0x00B5, 0x00B5, ImBidiClass_Left },
+    { 0x00BA, 0x00BA, ImBidiClass_Left },
+    { 0x00C0, 0x1FFF, ImBidiClass_Left },               // Latin-1 letters, Latin extended, Greek, Cyrillic...
+    { 0x2C00, IM_UNICODE_CODEPOINT_MAX, ImBidiClass_Left },             // Everything after the punctuation/symbol blocks (0x2000-0x2BFF stay neutral)
+};
+
+static const ImWchar GImBidiNumberSeparators[]  = { ':', '.', ',', '/' };                           // Between two numbers they belong to the number: 1.5  02/12/2026  11:30
+static const ImWchar GImBidiNumberTerminators[] = { '#', '$', '%', 0x00A2, 0x00A3, 0x00A4, 0x00A5, 0x00B0, 0x20AC, ImArabicCodepoint_PercentSign }; // Next to a number they belong to it: $12  75%
+static const ImWchar GImBidiMirrorPairs[][2]    = { { '(', ')' }, { '[', ']' }, { '{', '}' }, { '<', '>' } };
+
+static const unsigned char ImUtf8AsciiLimit     = 0x80;     // Bytes below it are plain ASCII
+static const float ImArabicRoundUp              = 0.99999f; // Same rounding as ImGui::CalcTextSize()
+static const float ImArabicMarkStackSpacing     = 0.9f;     // Several marks on the same side of a letter are stacked, this is the fraction of a mark's height between them
+static const int   ImArabicMaxStackedMarks      = 2;        // Real text never has more than a shadda and a vowel on one side, more marks are drawn on top of the last one instead of piling up
+
+static bool ImArabicIsCodepointInRanges(unsigned int c, const ImWcharRange* ranges, int count)
+{
+    for (int n = 0; n < count; n++)
+        if (c >= ranges[n].First && c <= ranges[n].Last)
+            return true;
+    return false;
+}
+
+template<int N> static bool ImArabicIsCodepointInList(unsigned int c, const ImWchar (&list)[N])
+{
+    for (int n = 0; n < N; n++)
+        if (c == list[n])
+            return true;
+    return false;
+}
+
+static bool ImArabicIsMark(unsigned int c)      { return ImArabicIsCodepointInRanges(c, GImArabicMarks, IM_COUNTOF(GImArabicMarks)); }
+static bool ImArabicIsMarkBelow(unsigned int c) { return ImArabicIsCodepointInList(c, GImArabicMarksBelow); }
+
+static ImBidiClass ImBidiClassOf(unsigned int c)
+{
+    for (const ImBidiClassRange& range : GImBidiClassRanges)
+        if (c >= range.First && c <= range.Last)
+            return range.Class;
+    return ImBidiClass_Neutral;
+}
+
+static ImWchar ImBidiMirror(ImWchar c)
+{
+    for (const ImWchar (&pair)[2] : GImBidiMirrorPairs)
+    {
+        if (c == pair[0]) return pair[1];
+        if (c == pair[1]) return pair[0];
+    }
+    return c;
+}
+
+// Does the text contain anything of the Arabic block? Only non-ASCII bytes are decoded.
+static bool ImArabicDetect(const char* begin, const char* end)
+{
+    for (const char* s = begin; s < end; )
+    {
+        if ((unsigned char)*s < ImUtf8AsciiLimit)
+        {
+            s++;
+            continue;
+        }
+        unsigned int c;
+        s += ImTextCharFromUtf8(&c, s, end);
+        if (c >= ImArabicCodepoint_BlockFirst && c <= ImArabicCodepoint_BlockLast)
+            return true;
+    }
+    return false;
+}
+
+// Is the paragraph right-to-left? Same rule as the Unicode algorithm: the first strong character decides.
+bool ImTextIsRightToLeft(const char* begin, const char* end)
+{
+    for (const char* s = begin; s < end; )
+    {
+        unsigned int c;
+        s += ImTextCharFromUtf8(&c, s, end);
+        const ImBidiClass bidi_class = ImBidiClassOf(c);
+        if (bidi_class == ImBidiClass_Left || bidi_class == ImBidiClass_Right)
+            return bidi_class == ImBidiClass_Right;
+    }
+    return false;
+}
+
+// What ImArabicJoin() knows about each source character, besides the index in GImArabicLetters[] for letters
+enum ImArabicSlot_
+{
+    ImArabicSlot_Other = -1,            // Not a letter or a mark (space, digit, Latin...)
+    ImArabicSlot_Mark  = -2,
+};
+
+static int ImArabicFindLetter(unsigned int c)
+{
+    if (ImArabicIsMark(c))
+        return ImArabicSlot_Mark;
+    int lo = 0, hi = IM_COUNTOF(GImArabicLetters) - 1;
+    while (lo <= hi)
+    {
+        const int mid = (lo + hi) / 2;
+        if (GImArabicLetters[mid].Codepoint == c)
+            return mid;
+        if (GImArabicLetters[mid].Codepoint < c)
+            lo = mid + 1;
+        else
+            hi = mid - 1;
+    }
+    return ImArabicSlot_Other;
+}
+
+static const ImArabicLamAlef* ImArabicFindLamAlef(unsigned int alef)
+{
+    for (const ImArabicLamAlef& ligature : GImArabicLamAlefLigatures)
+        if (ligature.Alef == alef)
+            return &ligature;
+    return NULL;
+}
+
+// Stage 1: decode the UTF-8 text and pick the contextual form of every letter.
+// Output (in logical order): b->Chars. Marks stay right behind their letter, '\n' is kept, '\r' and marks without a letter are dropped.
+// b->SourceGlyph tells where every source character ended up (a lam-alef is two source characters and one glyph).
+static void ImArabicJoin(ImTextBidiBuffers* b, const char* begin, const char* end)
+{
+    const int capacity = (int)(end - begin);        // Upper bound of the number of characters
+    b->Source.resize(capacity);
+    b->SourceOffset.resize(capacity + 1);
+    b->SourceGlyph.resize(capacity);
+    b->Slots.resize(capacity);
+    b->Chars.resize(capacity);
+
+    int count = 0;
+    const char* s = begin;
+    while (s < end)
+    {
+        unsigned int c;
+        const int length = ImTextCharFromUtf8(&c, s, end);
+        if (c == 0)
+            break;
+        b->SourceOffset[count] = (int)(s - begin);
+        b->Source[count++] = (ImWchar)c;
+        s += length;
+    }
+    b->SourceOffset[count] = (int)(s - begin);
+    for (int i = 0; i < count; i++)
+        b->SourceGlyph[i] = -1;
+
+    int out = 0;
+    for (int line_begin = 0; line_begin <= count; line_begin++)
+    {
+        int line_end = line_begin;
+        while (line_end < count && b->Source[line_end] != '\n')
+            line_end++;
+        for (int i = line_begin; i < line_end; i++)
+            b->Slots[i] = ImArabicFindLetter(b->Source[i]);
+
+        bool has_base = false;                      // A mark needs something in front of it to sit on
+        for (int i = line_begin; i < line_end; i++)
+        {
+            const ImWchar c = b->Source[i];
+            const int slot = b->Slots[i];
+            if (c == '\r')
+                continue;
+            if (slot == ImArabicSlot_Mark && !has_base)
+                continue;
+            if (slot < 0)
+            {
+                has_base |= (slot == ImArabicSlot_Other);
+                b->SourceGlyph[i] = out;
+                b->Chars[out++] = c;
+                continue;
+            }
+            has_base = true;
+
+            const ImArabicLetter& letter = GImArabicLetters[slot];
+            int previous = i - 1;                   // Neighbouring letters, looking through marks
+            while (previous >= line_begin && b->Slots[previous] == ImArabicSlot_Mark)
+                previous--;
+            int next = i + 1;
+            while (next < line_end && b->Slots[next] == ImArabicSlot_Mark)
+                next++;
+            const bool joins_previous = previous >= line_begin && b->Slots[previous] >= 0 && GImArabicLetters[b->Slots[previous]].Joining == ImArabicJoining_DualJoining;
+
+            // Lam followed by an alef is a single glyph
+            const ImArabicLamAlef* lam_alef = (c == ImArabicCodepoint_Lam && next < line_end) ? ImArabicFindLamAlef(b->Source[next]) : NULL;
+            if (lam_alef != NULL)
+            {
+                const int glyph = out;
+                b->Chars[out++] = (ImWchar)(lam_alef->Isolated + (joins_previous ? ImArabicForm_Final : ImArabicForm_Isolated));
+                b->SourceGlyph[i] = b->SourceGlyph[next] = glyph;
+                for (int k = i + 1; k < next; k++)  // Marks that sat between lam and alef
+                {
+                    b->SourceGlyph[k] = out;
+                    b->Chars[out++] = b->Source[k];
+                }
+                i = next;
+                continue;
+            }
+
+            const bool joins_next = letter.Joining == ImArabicJoining_DualJoining && next < line_end && b->Slots[next] >= 0 && GImArabicLetters[b->Slots[next]].Joining != ImArabicJoining_NonJoining;
+            ImArabicForm form = ImArabicForm_Isolated;
+            if (letter.Joining == ImArabicJoining_RightJoining)
+                form = joins_previous ? ImArabicForm_Final : ImArabicForm_Isolated;
+            else if (letter.Joining == ImArabicJoining_DualJoining)
+                form = joins_previous ? (joins_next ? ImArabicForm_Medial : ImArabicForm_Final) : (joins_next ? ImArabicForm_Initial : ImArabicForm_Isolated);
+            b->SourceGlyph[i] = out;
+            b->Chars[out++] = (c == ImArabicCodepoint_Tatweel) ? c : (ImWchar)(letter.Isolated + form);
+        }
+
+        if (line_end < count)
+        {
+            b->SourceGlyph[line_end] = out;
+            b->Chars[out++] = '\n';
+        }
+        line_begin = line_end;
+    }
+    b->Chars.resize(out);
+    b->Source.resize(count);                        // From here on the sizes of these tell the number of source characters
+    b->SourceOffset.resize(count + 1);
+    b->SourceGlyph.resize(count);
+}
+
+// Stage 2: bidi embedding level of every glyph, paragraph by paragraph (this is the part of the Unicode algorithm that matters for UI text).
+static void ImBidiResolveLevels(ImTextBidiBuffers* b)
+{
+    const int count = b->Chars.Size;
+    b->Levels.resize(count);
+    b->Classes.resize(count);
+    const ImWchar* chars = b->Chars.Data;
+    ImBidiLevel* levels = b->Levels.Data;
+    ImU8* cls = b->Classes.Data;
+
+    int end = 0;
+    for (int begin = 0; begin <= count; begin = end + 1)
+    {
+        end = begin;
+        while (end < count && chars[end] != '\n')
+            end++;
+        if (end < count)
+            levels[end] = ImBidiLevel_LeftToRight;
+        for (int i = begin; i < end; i++)
+            cls[i] = (ImU8)ImBidiClassOf(chars[i]);
+
+        // Separators between two numbers of the same kind join them (1.5, 02/12/2026, 11:30)
+        for (int i = begin + 1; i < end - 1; i++)
+            if (cls[i] == ImBidiClass_Neutral && ImArabicIsCodepointInList(chars[i], GImBidiNumberSeparators) && (cls[i - 1] == ImBidiClass_EuropeanNumber || cls[i - 1] == ImBidiClass_ArabicNumber) && cls[i - 1] == cls[i + 1])
+                cls[i] = cls[i - 1];
+        // $12 and 12% stay attached to the number
+        for (int i = begin + 1; i < end; i++)
+            if (cls[i] == ImBidiClass_Neutral && ImArabicIsCodepointInList(chars[i], GImBidiNumberTerminators) && cls[i - 1] == ImBidiClass_EuropeanNumber)
+                cls[i] = ImBidiClass_EuropeanNumber;
+        for (int i = end - 2; i >= begin; i--)
+            if (cls[i] == ImBidiClass_Neutral && ImArabicIsCodepointInList(chars[i], GImBidiNumberTerminators) && cls[i + 1] == ImBidiClass_EuropeanNumber)
+                cls[i] = ImBidiClass_EuropeanNumber;
+
+        // The first strong character decides the paragraph direction
+        bool paragraph_rtl = false;
+        for (int i = begin; i < end; i++)
+            if (cls[i] == ImBidiClass_Left || cls[i] == ImBidiClass_Right)
+            {
+                paragraph_rtl = (cls[i] == ImBidiClass_Right);
+                break;
+            }
+        const ImBidiClass paragraph_class = paragraph_rtl ? ImBidiClass_Right : ImBidiClass_Left;
+
+        // A European number that follows Latin text is Latin: "Windows 11", "Version 1.9.0"
+        ImBidiClass last_strong = paragraph_class;
+        for (int i = begin; i < end; i++)
+        {
+            if (cls[i] == ImBidiClass_Left || cls[i] == ImBidiClass_Right)
+                last_strong = cls[i];
+            else if (cls[i] == ImBidiClass_EuropeanNumber && last_strong == ImBidiClass_Left)
+                cls[i] = ImBidiClass_Left;
+        }
+
+        // Levels. A run of neutrals takes the direction of its neighbours when they agree (numbers count as right-to-left), the paragraph direction otherwise.
+        const ImBidiLevel left_level = paragraph_rtl ? ImBidiLevel_EmbeddedLeftToRight : ImBidiLevel_LeftToRight;
+        const ImBidiLevel right_level = ImBidiLevel_RightToLeft;
+        ImBidiClass previous_class = paragraph_class;
+        for (int i = begin; i < end; i++)
+        {
+            if (cls[i] == ImBidiClass_Left)
+            {
+                previous_class = ImBidiClass_Left;
+                levels[i] = left_level;
+            }
+            else if (cls[i] == ImBidiClass_Right)
+            {
+                previous_class = ImBidiClass_Right;
+                levels[i] = right_level;
+            }
+            else if (cls[i] == ImBidiClass_EuropeanNumber || cls[i] == ImBidiClass_ArabicNumber)
+            {
+                previous_class = ImBidiClass_Right;
+                levels[i] = ImBidiLevel_EmbeddedLeftToRight;
+            }
+            else
+            {
+                int run_end = i;
+                while (run_end < end && cls[run_end] == ImBidiClass_Neutral)
+                    run_end++;
+                const ImBidiClass next_class = (run_end < end) ? (cls[run_end] == ImBidiClass_Left ? ImBidiClass_Left : ImBidiClass_Right) : paragraph_class;
+                const ImBidiClass run_class = (previous_class == next_class) ? previous_class : paragraph_class;
+                for (int k = i; k < run_end; k++)
+                    levels[k] = (run_class == ImBidiClass_Right) ? right_level : left_level;
+                i = run_end - 1;
+            }
+        }
+    }
+}
+
+static const int ImUtf8MaxCharLength = 4;           // Bytes of the longest UTF-8 sequence
+
+// Metrics of a font at one size. Advances come straight from the font atlas, exactly like ImFontCalcTextSizeEx() computes them.
+struct ImArabicMetrics
+{
+    ImFontBaked*    Baked;
+    float           Scale;                          // Atlas pixels -> requested size
+    float           LineHeight;
+
+    ImArabicMetrics(ImFont* font, float size)   { Baked = font->GetFontBaked(size); Scale = size / Baked->Size; LineHeight = size; }
+    float           GetAdvance(ImWchar c) const { return Baked->GetCharAdvance(c) * Scale; }
+};
+
+// Marks and line breaks have no advance
+static float ImArabicGetAdvance(const ImArabicMetrics& metrics, ImWchar c)
+{
+    return (c == '\n' || ImArabicIsMark(c)) ? 0.0f : metrics.GetAdvance(c);
+}
+
+// The character that is drawn for a glyph: brackets are mirrored in right-to-left runs
+static ImWchar ImArabicGetDisplayChar(const ImTextBidiBuffers* b, int glyph)
+{
+    const ImWchar c = b->Chars[glyph];
+    return ImBidiLevelIsRtl(b->Levels[glyph]) ? ImBidiMirror(c) : c;
+}
+
+// Stage 3: split into lines (one per paragraph, and when wrap_width > 0 word-wrapped on the logical text) and measure them.
+// Fills b->Advance and b->Lines.
+static void ImArabicLayout(ImTextBidiBuffers* b, const ImArabicMetrics& metrics, float wrap_width)
+{
+    const ImWchar* chars = b->Chars.Data;
+    const int count = b->Chars.Size;
+    b->Lines.resize(0);
+    b->Advance.resize(count);
+    for (int i = 0; i < count; i++)
+        b->Advance[i] = ImArabicGetAdvance(metrics, chars[i]);
+    const float* advance = b->Advance.Data;
+
+    int paragraph_end = 0;
+    for (int paragraph_begin = 0; paragraph_begin <= count; paragraph_begin = paragraph_end + 1)
+    {
+        paragraph_end = paragraph_begin;
+        while (paragraph_end < count && chars[paragraph_end] != '\n')
+            paragraph_end++;
+
+        bool rtl = false;
+        for (int i = paragraph_begin; i < paragraph_end; i++)
+        {
+            const ImBidiClass bidi_class = ImBidiClassOf(chars[i]);
+            if (bidi_class == ImBidiClass_Left || bidi_class == ImBidiClass_Right)
+            {
+                rtl = (bidi_class == ImBidiClass_Right);
+                break;
+            }
+        }
+
+        int line_begin = paragraph_begin;
+        for (;;)
+        {
+            int line_end = paragraph_end;
+            int next_line_begin = paragraph_end;
+            if (wrap_width > 0.0f)
+            {
+                // Break after the last blank that fits. Blanks at the end of a line are allowed to overflow, like ImGui does.
+                float width = 0.0f;
+                int last_blank_begin = -1, last_blank_end = -1;
+                bool in_blanks = false;
+                for (int i = line_begin; i < paragraph_end; i++)
+                {
+                    if (ImArabicIsMark(chars[i]))
+                        continue;
+                    if (chars[i] == ' ' || chars[i] == '\t')
+                    {
+                        if (!in_blanks)
+                            last_blank_begin = i;
+                        last_blank_end = i + 1;
+                        in_blanks = true;
+                        width += advance[i];
+                        continue;
+                    }
+                    if (i > line_begin && width + advance[i] > wrap_width)
+                    {
+                        const bool has_blank = last_blank_begin > line_begin;
+                        line_end = has_blank ? last_blank_begin : i;
+                        next_line_begin = has_blank ? last_blank_end : i;
+                        break;
+                    }
+                    width += advance[i];
+                    in_blanks = false;
+                }
+            }
+
+            float line_width = 0.0f;
+            for (int i = line_begin; i < line_end; i++)
+                line_width += advance[i];
+            ImTextBidiLine line;
+            line.Begin = line_begin;
+            line.End = line_end;
+            line.Rtl = rtl;
+            line.Width = line_width;
+            b->Lines.push_back(line);
+
+            if (next_line_begin >= paragraph_end)
+                break;
+            line_begin = next_line_begin;
+            while (line_begin < paragraph_end && ImArabicIsMark(chars[line_begin]))    // Marks that followed the blank we broke on
+                line_begin++;
+            if (line_begin >= paragraph_end)
+                break;
+        }
+    }
+}
+
+// Stage 4: visual order of the glyphs [begin, end) of one line, as indices into b->Chars. Marks come right after their letter.
+static void ImArabicReorderLine(ImTextBidiBuffers* b, int begin, int end)
+{
+    const int count = end - begin;
+    b->Order.resize(count);
+    b->OrderLevels.resize(count);
+    const ImWchar* chars = b->Chars.Data;
+    int* order = b->Order.Data;
+    ImBidiLevel* levels = b->OrderLevels.Data;
+    for (int i = 0; i < count; i++)
+    {
+        order[i] = begin + i;
+        levels[i] = b->Levels[begin + i];
+    }
+
+    // A letter and its marks are reversed once up front in right-to-left runs, so that reversing the run puts the marks back behind the letter
+    for (int i = 0; i < count; i++)
+    {
+        if (ImArabicIsMark(chars[order[i]]) || i + 1 >= count || !ImArabicIsMark(chars[order[i + 1]]) || !ImBidiLevelIsRtl(levels[i]))
+            continue;
+        int cluster_end = i + 1;
+        while (cluster_end < count && ImArabicIsMark(chars[order[cluster_end]]))
+            cluster_end++;
+        for (int a = i, z = cluster_end - 1; a < z; a++, z--)
+            ImSwap(order[a], order[z]);
+        i = cluster_end - 1;
+    }
+
+    // Rule L2: from the highest level down to the lowest odd one, reverse every run at that level or higher
+    int highest_level = 0, lowest_odd_level = INT_MAX;
+    for (int i = 0; i < count; i++)
+    {
+        highest_level = ImMax(highest_level, (int)levels[i]);
+        if (ImBidiLevelIsRtl(levels[i]))
+            lowest_odd_level = ImMin(lowest_odd_level, (int)levels[i]);
+    }
+    for (int level = highest_level; level >= lowest_odd_level; level--)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            if (levels[i] < level)
+                continue;
+            int run_end = i;
+            while (run_end < count && levels[run_end] >= level)
+                run_end++;
+            for (int a = i, z = run_end - 1; a < z; a++, z--)
+            {
+                ImSwap(order[a], order[z]);
+                ImSwap(levels[a], levels[z]);
+            }
+            i = run_end - 1;
+        }
+    }
+}
+
+static bool GImArabicIsDrawing = false;             // The AddText() calls we make while drawing must not be shaped again
+struct ImArabicDrawingScope
+{
+    ImArabicDrawingScope()  { GImArabicIsDrawing = true; }
+    ~ImArabicDrawingScope() { GImArabicIsDrawing = false; }
+};
+
+// Called at the top of ImFont::RenderText(): AddText(), InputText() and the rest all end up there. Returns false if there is nothing Arabic to do.
+static bool ImArabicRenderText(ImFont* font, ImDrawList* draw_list, float size, const ImVec2& pos, ImU32 col, const ImVec4& clip_rect, const char* text_begin, const char* text_end, float wrap_width, ImDrawTextFlags flags)
+{
+    const char* end = text_end ? text_end : text_begin + ImStrlen(text_begin);
+    if (GImArabicIsDrawing || !ImArabicDetect(text_begin, end))
+        return false;
+    ImArabicDrawingScope drawing_scope;
+    const ImVec4* clip = (flags & ImDrawTextFlags_CpuFineClip) ? &clip_rect : NULL;
+
+    ImTextBidiBuffers* b = &draw_list->_Data->TextBidi;
+    const ImArabicMetrics metrics(font, size);
+    ImArabicJoin(b, text_begin, end);
+    ImBidiResolveLevels(b);
+    ImArabicLayout(b, metrics, wrap_width);
+
+    float block_width = 0.0f;                       // Right-to-left lines of wrapped text are aligned to the right edge of the block
+    for (const ImTextBidiLine& line : b->Lines)
+        block_width = ImMax(block_width, line.Width);
+    block_width = (float)(int)(block_width + ImArabicRoundUp);
+
+    float y = pos.y;
+    for (int line_n = 0; line_n < b->Lines.Size; line_n++, y += metrics.LineHeight)
+    {
+        const ImTextBidiLine line = b->Lines[line_n];
+        if (line.End <= line.Begin)
+            continue;
+        ImArabicReorderLine(b, line.Begin, line.End);
+        const int count = line.End - line.Begin;
+
+        // All the letters in one go. Marks are drawn afterwards as overlays.
+        b->Utf8.resize(count * ImUtf8MaxCharLength + 1);
+        char* utf8 = b->Utf8.Data;
+        int utf8_length = 0;
+        bool has_marks = false;
+        for (int k = 0; k < count; k++)
+        {
+            const int glyph = b->Order[k];
+            if (ImArabicIsMark(b->Chars[glyph]))
+                has_marks = true;
+            else
+                utf8_length += ImTextCharToUtf8(utf8 + utf8_length, ImArabicGetDisplayChar(b, glyph));
+        }
+        const float x = pos.x + ((wrap_width > 0.0f && line.Rtl) ? block_width - line.Width : 0.0f);
+        if (utf8_length > 0)
+            draw_list->AddText(font, size, ImVec2(x, y), col, utf8, utf8 + utf8_length, 0.0f, clip);
+        if (!has_marks)
+            continue;
+
+        float letter_x = x, letter_advance = 0.0f;  // Pen position and advance of the letter the marks belong to
+        ImWchar letter = 0;
+        float height_above = 0.0f, height_below = 0.0f, shadda_height = 0.0f;
+        int marks_above = 0, marks_below = 0;
+        bool has_letter = false;
+        for (int k = 0; k < count; k++)
+        {
+            const int glyph = b->Order[k];
+            const ImWchar c = b->Chars[glyph];
+            if (!ImArabicIsMark(c))
+            {
+                letter_x += letter_advance;
+                letter = ImArabicGetDisplayChar(b, glyph);
+                letter_advance = b->Advance[glyph];
+                height_above = height_below = shadda_height = 0.0f;
+                marks_above = marks_below = 0;
+                has_letter = true;
+                // A shadda always sits closest to the letter, the other marks above go over it
+                for (int m = k + 1; m < count && ImArabicIsMark(b->Chars[b->Order[m]]); m++)
+                    if (b->Chars[b->Order[m]] == ImArabicCodepoint_Shadda)
+                    {
+                        const ImFontGlyph* shadda = metrics.Baked->FindGlyph(ImArabicCodepoint_Shadda);
+                        shadda_height = shadda ? (shadda->Y1 - shadda->Y0) * metrics.Scale * ImArabicMarkStackSpacing : 0.0f;
+                    }
+                continue;
+            }
+            if (!has_letter)
+                continue;
+            // FindGlyph() can load a glyph into the font, which moves all the others: read what we need from a glyph before looking up the next one
+            const ImFontGlyph* letter_glyph = metrics.Baked->FindGlyph(letter);
+            const float letter_center = (letter_glyph && letter_glyph->X1 > letter_glyph->X0) ? (letter_glyph->X0 + letter_glyph->X1) * 0.5f * metrics.Scale : letter_advance * 0.5f;
+            const ImFontGlyph* mark_glyph = metrics.Baked->FindGlyph(c);
+            const float mark_center = (mark_glyph && mark_glyph->X1 > mark_glyph->X0) ? (mark_glyph->X0 + mark_glyph->X1) * 0.5f * metrics.Scale : 0.0f;
+            const float mark_height = mark_glyph ? (mark_glyph->Y1 - mark_glyph->Y0) * metrics.Scale : 0.0f;
+            const bool below = ImArabicIsMarkBelow(c);
+            char mark_utf8[ImUtf8MaxCharLength + 1];
+            const int mark_utf8_length = ImTextCharToUtf8(mark_utf8, c);
+            const float offset_y = below ? height_below : (c == ImArabicCodepoint_Shadda ? 0.0f : -(shadda_height + height_above));
+            draw_list->AddText(font, size, ImVec2(letter_x + letter_center - mark_center, y + offset_y), col, mark_utf8, mark_utf8 + mark_utf8_length, 0.0f, clip);
+            if (below && marks_below++ < ImArabicMaxStackedMarks)
+                height_below += mark_height * ImArabicMarkStackSpacing;
+            else if (!below && c != ImArabicCodepoint_Shadda && marks_above++ < ImArabicMaxStackedMarks)
+                height_above += mark_height * ImArabicMarkStackSpacing;
+        }
+    }
+    return true;
+}
+
+// Called at the top of ImFont::CalcTextSizeA(): size of the text as ImArabicRenderText() lays it out. Returns false if there is nothing Arabic to do.
+static bool ImArabicCalcTextSize(ImFont* font, float size, float max_width, float wrap_width, const char* text_begin, const char* text_end, const char** out_remaining, ImVec2* out_size)
+{
+    if (out_remaining != NULL || max_width < FLT_MAX || GImGui == NULL || text_begin == NULL) // Callers that want to know where the text got cut off keep the logical-order behavior
+        return false;
+    const char* end = text_end ? text_end : text_begin + ImStrlen(text_begin);
+    if (!ImArabicDetect(text_begin, end))
+        return false;
+    ImTextBidiBuffers* b = &GImGui->DrawListSharedData.TextBidi;
+    const ImArabicMetrics metrics(font, size);
+    ImArabicJoin(b, text_begin, end);
+    ImArabicLayout(b, metrics, wrap_width);
+
+    float width = 0.0f;
+    for (const ImTextBidiLine& line : b->Lines)
+        width = ImMax(width, line.Width);
+    float height = metrics.LineHeight * b->Lines.Size;
+    if (b->Lines.Size > 1 && b->Lines.back().Width <= 0.0f) // Same as ImFontCalcTextSizeEx(): a trailing empty line does not count
+        height -= metrics.LineHeight;
+    *out_size = ImVec2(width, height);
+    return true;
+}
+
+//-----------------------------------------------------------------------------
+// Caret, hit-testing and selection on bidirectional lines (used by InputText).
+// A line is a sequence of 'units': one per source character that has a width (a lam-alef ligature is two units sharing one glyph).
+// Marks have no width and belong to the unit in front of them. Units sit next to each other, so a line with N units has N+1 boundaries between them.
+// A logical cursor position can be drawn at two places when the direction changes at that position (ImTextCaretAffinity picks one), and
+// every boundary can be expressed as a cursor position + affinity. That is what makes visual caret movement possible.
+//-----------------------------------------------------------------------------
+
+static const float ImBidiSpanMergeTolerance = 0.01f;   // Selected units closer than this belong to the same span
+
+static int ImBidiByteOffsetToSourceIndex(const ImTextBidiBuffers* b, int byte_offset)
+{
+    int lo = 0, hi = b->Source.Size;                // First source character that starts at or after the offset
+    while (lo < hi)
+    {
+        const int mid = (lo + hi) / 2;
+        if (b->SourceOffset[mid] < byte_offset)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+// Builds the units of one line (no '\n' in it). Returns false if the line has no Arabic: then plain left-to-right code applies.
+static bool ImBidiBuildLine(ImTextBidiBuffers* b, ImFont* font, float size, const char* line_begin, const char* line_end)
+{
+    if (!ImArabicDetect(line_begin, line_end))
+        return false;
+    const ImArabicMetrics metrics(font, size);
+    ImArabicJoin(b, line_begin, line_end);
+    ImBidiResolveLevels(b);
+    const int glyph_count = b->Chars.Size;
+    const int source_count = b->Source.Size;
+
+    b->Advance.resize(glyph_count);
+    for (int g = 0; g < glyph_count; g++)
+        b->Advance[g] = ImArabicGetAdvance(metrics, b->Chars[g]);
+    ImArabicReorderLine(b, 0, glyph_count);
+
+    // Horizontal extent of every glyph, in visual order
+    b->GlyphX0.resize(glyph_count);
+    b->GlyphX1.resize(glyph_count);
+    b->GlyphUnitCount.resize(glyph_count);
+    b->GlyphUnitSeen.resize(glyph_count);
+    float x = 0.0f;
+    for (int k = 0; k < glyph_count; k++)
+    {
+        const int glyph = b->Order[k];
+        b->GlyphX0[glyph] = x;
+        x += b->Advance[glyph];
+        b->GlyphX1[glyph] = x;
+        b->GlyphUnitCount[glyph] = b->GlyphUnitSeen[glyph] = 0;
+    }
+    for (int i = 0; i < source_count; i++)
+        if (b->SourceGlyph[i] >= 0 && !ImArabicIsMark(b->Source[i]))
+            b->GlyphUnitCount[b->SourceGlyph[i]]++;
+
+    // Extent of every source character. A glyph made of several characters (lam-alef) is split in equal parts, in reading order.
+    b->SourceX0.resize(source_count);
+    b->SourceX1.resize(source_count);
+    b->SourceLevel.resize(source_count);
+    b->Units.resize(0);
+    float trailing_x = 0.0f;                        // Marks, and characters that were dropped, have no width: they sit on the trailing edge of the unit before them
+    ImBidiLevel trailing_level = ImBidiLevel_LeftToRight;
+    for (int i = 0; i < source_count; i++)
+    {
+        const int glyph = b->SourceGlyph[i];
+        if (glyph < 0 || ImArabicIsMark(b->Source[i]))
+        {
+            b->SourceX0[i] = b->SourceX1[i] = trailing_x;
+            b->SourceLevel[i] = trailing_level;
+            continue;
+        }
+        const ImBidiLevel level = b->Levels[glyph];
+        const int part = b->GlyphUnitSeen[glyph]++;
+        const int parts = b->GlyphUnitCount[glyph];
+        const float width = b->GlyphX1[glyph] - b->GlyphX0[glyph];
+        const bool rtl = ImBidiLevelIsRtl(level);
+        const float start = rtl ? b->GlyphX1[glyph] - width * (part + 1) / parts : b->GlyphX0[glyph] + width * part / parts;
+        b->SourceX0[i] = start;
+        b->SourceX1[i] = start + width / parts;
+        b->SourceLevel[i] = level;
+        trailing_x = rtl ? b->SourceX0[i] : b->SourceX1[i];
+        trailing_level = level;
+        b->Units.push_back(i);
+    }
+
+    // Visual order of the units (insertion sort: lines are short)
+    for (int u = 1; u < b->Units.Size; u++)
+    {
+        const int unit = b->Units[u];
+        int v = u;
+        while (v > 0 && b->SourceX0[b->Units[v - 1]] > b->SourceX0[unit])
+        {
+            b->Units[v] = b->Units[v - 1];
+            v--;
+        }
+        b->Units[v] = unit;
+    }
+    return true;
+}
+
+// x of the leading edge (where the character starts in its own direction) or of the trailing edge of a source character
+static float ImBidiGetEdgeX(const ImTextBidiBuffers* b, int source_index, bool leading)
+{
+    const bool rtl = ImBidiLevelIsRtl(b->SourceLevel[source_index]);
+    return (leading != rtl) ? b->SourceX0[source_index] : b->SourceX1[source_index];
+}
+
+// Upstream: the caret sits on the trailing edge of the character before the cursor (typing continues that run).
+// Downstream: it sits on the leading edge of the character after it.
+static float ImBidiGetCaretX(const ImTextBidiBuffers* b, int cursor, ImTextCaretAffinity affinity)
+{
+    const int count = b->Source.Size;
+    if (count == 0)
+        return 0.0f;
+    if (cursor > 0 && (affinity == ImTextCaretAffinity_Upstream || cursor >= count))
+        return ImBidiGetEdgeX(b, cursor - 1, false);
+    return ImBidiGetEdgeX(b, ImMin(cursor, count - 1), true);
+}
+
+static float ImBidiGetBoundaryX(const ImTextBidiBuffers* b, int boundary)
+{
+    return (boundary == 0) ? b->SourceX0[b->Units[0]] : b->SourceX1[b->Units[boundary - 1]];
+}
+
+static int ImBidiFindNearestBoundary(const ImTextBidiBuffers* b, float x)
+{
+    int nearest = 0;
+    float nearest_distance = FLT_MAX;
+    if (b->Units.Size == 0)
+        return nearest;
+    for (int boundary = 0; boundary <= b->Units.Size; boundary++)
+    {
+        const float distance = ImFabs(ImBidiGetBoundaryX(b, boundary) - x);
+        if (distance < nearest_distance)
+        {
+            nearest = boundary;
+            nearest_distance = distance;
+        }
+    }
+    return nearest;
+}
+
+// End of a unit in source characters: the marks behind it belong to it
+static int ImBidiGetUnitEnd(const ImTextBidiBuffers* b, int unit)
+{
+    int end = unit + 1;
+    while (end < b->Source.Size && ImArabicIsMark(b->Source[end]))
+        end++;
+    return end;
+}
+
+// The cursor position + affinity that draws the caret on a given boundary
+static void ImBidiBoundaryToCaret(const ImTextBidiBuffers* b, int boundary, int* out_cursor, ImTextCaretAffinity* out_affinity)
+{
+    *out_cursor = 0;
+    *out_affinity = ImTextCaretAffinity_Upstream;
+    if (b->Units.Size == 0)
+        return;
+    const bool on_right_edge_of_unit = boundary > 0;    // The unit on the left of the boundary, or the first unit for the left end of the line
+    const int unit = b->Units[on_right_edge_of_unit ? boundary - 1 : 0];
+    const bool at_trailing_edge = on_right_edge_of_unit != ImBidiLevelIsRtl(b->SourceLevel[unit]);
+    *out_cursor = at_trailing_edge ? ImBidiGetUnitEnd(b, unit) : unit;
+    *out_affinity = at_trailing_edge ? ImTextCaretAffinity_Upstream : ImTextCaretAffinity_Downstream;
+}
+
+static ImTextBidiBuffers* ImBidiGetBuffers()
+{
+    return GImGui ? &GImGui->DrawListSharedData.TextBidi : NULL;
+}
+
+// x position of the caret. cursor is a byte offset from line_begin.
+bool ImFontBidiCaretX(ImFont* font, float size, const char* line_begin, const char* line_end, int cursor, ImTextCaretAffinity affinity, float* out_x)
+{
+    ImTextBidiBuffers* b = ImBidiGetBuffers();
+    if (b == NULL || !ImBidiBuildLine(b, font, size, line_begin, line_end))
+        return false;
+    *out_x = ImBidiGetCaretX(b, ImBidiByteOffsetToSourceIndex(b, cursor), affinity);
+    return true;
+}
+
+// Cursor position nearest to x (relative to the start of the line).
+bool ImFontBidiHitTest(ImFont* font, float size, const char* line_begin, const char* line_end, float x, int* out_cursor, ImTextCaretAffinity* out_affinity)
+{
+    ImTextBidiBuffers* b = ImBidiGetBuffers();
+    if (b == NULL || !ImBidiBuildLine(b, font, size, line_begin, line_end))
+        return false;
+    int cursor;
+    ImBidiBoundaryToCaret(b, ImBidiFindNearestBoundary(b, x), &cursor, out_affinity);
+    *out_cursor = b->SourceOffset[cursor];
+    return true;
+}
+
+// Moves the caret to the next boundary on its left (ImGuiDir_Left) or right (ImGuiDir_Right) on screen, whatever the direction of the text there.
+// At the end of the line the cursor stays where it is.
+bool ImFontBidiMoveCaret(ImFont* font, float size, const char* line_begin, const char* line_end, int cursor, ImTextCaretAffinity affinity, ImGuiDir direction, int* out_cursor, ImTextCaretAffinity* out_affinity)
+{
+    IM_ASSERT(direction == ImGuiDir_Left || direction == ImGuiDir_Right);
+    ImTextBidiBuffers* b = ImBidiGetBuffers();
+    if (b == NULL || !ImBidiBuildLine(b, font, size, line_begin, line_end))
+        return false;
+    *out_cursor = cursor;
+    *out_affinity = affinity;
+    if (b->Units.Size == 0)
+        return true;
+    const int current = ImBidiFindNearestBoundary(b, ImBidiGetCaretX(b, ImBidiByteOffsetToSourceIndex(b, cursor), affinity));
+    const int target = ImClamp(current + (direction == ImGuiDir_Right ? 1 : -1), 0, b->Units.Size);
+    if (target == current)
+        return true;
+    int target_cursor;
+    ImBidiBoundaryToCaret(b, target, &target_cursor, out_affinity);
+    *out_cursor = b->SourceOffset[target_cursor];
+    return true;
+}
+
+// Horizontal spans [x0, x1] covered by the selection [selection_begin, selection_end) (byte offsets from line_begin). A selection can be made of
+// several spans on bidirectional text. Returns the number of spans, or -1 if the line has no Arabic.
+int ImFontBidiSelectionSpans(ImFont* font, float size, const char* line_begin, const char* line_end, int selection_begin, int selection_end, ImVec2* out_spans, int max_spans)
+{
+    ImTextBidiBuffers* b = ImBidiGetBuffers();
+    if (b == NULL || max_spans <= 0 || !ImBidiBuildLine(b, font, size, line_begin, line_end))
+        return -1;
+    const int first = ImBidiByteOffsetToSourceIndex(b, selection_begin);
+    const int last = ImBidiByteOffsetToSourceIndex(b, selection_end);
+    int span_count = 0;
+    for (int u = 0; u < b->Units.Size; u++)
+    {
+        const int unit = b->Units[u];
+        if (unit < first || unit >= last)
+            continue;
+        const bool touches_previous = span_count > 0 && b->SourceX0[unit] <= out_spans[span_count - 1].y + ImBidiSpanMergeTolerance;
+        if (touches_previous || span_count == max_spans)    // Past the capacity the last span just grows
+            out_spans[span_count - 1].y = ImMax(out_spans[span_count - 1].y, b->SourceX1[unit]);
+        else
+            out_spans[span_count++] = ImVec2(b->SourceX0[unit], b->SourceX1[unit]);
+    }
+    return span_count;
+}
+
 ImDrawList::ImDrawList(ImDrawListSharedData* shared_data)
 {
     memset((void*)this, 0, sizeof(*this));
@@ -7292,6 +8341,9 @@ ImVec2 ImFontCalcTextSizeEx(ImFont* font, float size, float max_width, float wra
 
 ImVec2 ImFont::CalcTextSizeA(float size, float max_width, float wrap_width, const char* text_begin, const char* text_end, const char** out_remaining)
 {
+    ImVec2 arabic_size;
+    if (ImArabicCalcTextSize(this, size, max_width, wrap_width, text_begin, text_end, out_remaining, &arabic_size))
+        return arabic_size;
     return ImFontCalcTextSizeEx(this, size, max_width, wrap_width, text_begin, text_end, text_end, out_remaining, NULL, ImDrawTextFlags_None);
 }
 
@@ -7343,6 +8395,9 @@ void ImFont::RenderChar(ImDrawList* draw_list, float size, const ImVec2& pos, Im
 // DO NOT CALL DIRECTLY THIS WILL CHANGE WILDLY IN 2026. Use ImDrawList::AddText().
 void ImFont::RenderText(ImDrawList* draw_list, float size, const ImVec2& pos, ImU32 col, const ImVec4& clip_rect, const char* text_begin, const char* text_end, float wrap_width, ImDrawTextFlags flags)
 {
+    if (ImArabicRenderText(this, draw_list, size, pos, col, clip_rect, text_begin, text_end, wrap_width, flags))
+        return;
+
 begin:
     // Align to be pixel perfect
     float x = pos.x;

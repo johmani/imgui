@@ -4073,6 +4073,22 @@ bool ImGui::InputDouble(const char* label, double* v, double step, double step_f
 // - DebugNodeInputTextState() [Internal]
 //-------------------------------------------------------------------------
 
+// Arabic and bidirectional text: on a line that has Arabic the caret moves, hit-tests and selects in the order of the screen, not in the order of the buffer.
+// Word-wrapped fields keep the logical behavior (the wrapping is done on the unshaped text).
+static const int InputTextBidiMaxSpans = 16;        // A selection is drawn as one rectangle per span, spans are merged so this is plenty
+
+static ImTextCaretAffinity InputTextGetCaretAffinity(const ImGuiInputTextState* obj, int cursor)
+{
+    return (obj->CaretAffinityCursor == cursor) ? (ImTextCaretAffinity)obj->CaretAffinity : ImTextCaretAffinity_Upstream;
+}
+
+static void InputTextSetCaretAffinity(ImGuiInputTextState* obj, int cursor, ImTextCaretAffinity affinity)
+{
+    obj->CaretAffinityCursor = cursor;
+    obj->CaretAffinity = (ImS8)affinity;
+}
+
+
 namespace ImStb
 {
 #include "imstb_textedit.h"
@@ -4218,8 +4234,106 @@ static int  STB_TEXTEDIT_MOVEWORDRIGHT_WIN(ImGuiInputTextState* obj, int idx)
     return idx > len ? len : idx;
 }
 static int  STB_TEXTEDIT_MOVEWORDRIGHT_IMPL(ImGuiInputTextState* obj, int idx)  { ImGuiContext& g = *obj->Ctx; if (g.IO.ConfigMacOSXBehaviors) return STB_TEXTEDIT_MOVEWORDRIGHT_MAC(obj, idx); else return STB_TEXTEDIT_MOVEWORDRIGHT_WIN(obj, idx); }
-#define STB_TEXTEDIT_MOVEWORDLEFT       STB_TEXTEDIT_MOVEWORDLEFT_IMPL  // They need to be #define for stb_textedit.h
-#define STB_TEXTEDIT_MOVEWORDRIGHT      STB_TEXTEDIT_MOVEWORDRIGHT_IMPL
+
+static bool InputTextBidiGetLine(const ImGuiInputTextState* obj, int idx, const char** out_begin, const char** out_end)
+{
+    if (obj->WrapWidth > 0.0f)
+        return false;
+    const char* text = obj->TextSrc;
+    const char* text_end = text + obj->TextLen;
+    const char* begin = text + ImClamp(idx, 0, obj->TextLen);
+    const char* end = begin;
+    while (begin > text && begin[-1] != '\n')
+        begin--;
+    while (end < text_end && *end != '\n')
+        end++;
+    *out_begin = begin;
+    *out_end = end;
+    return true;
+}
+
+// Arrow keys: next cursor position on the left/right of the caret on screen
+static int InputTextMoveCursor(ImGuiInputTextState* obj, int idx, ImGuiDir direction)
+{
+    ImGuiContext& g = *obj->Ctx;
+    const char* line_begin;
+    const char* line_end;
+    int cursor;
+    ImTextCaretAffinity affinity;
+    if (InputTextBidiGetLine(obj, idx, &line_begin, &line_end) && ImFontBidiMoveCaret(g.Font, g.FontSize, line_begin, line_end, (int)(obj->TextSrc + idx - line_begin), InputTextGetCaretAffinity(obj, idx), direction, &cursor, &affinity))
+    {
+        const int new_idx = (int)(line_begin - obj->TextSrc) + cursor;
+        InputTextSetCaretAffinity(obj, new_idx, affinity);
+        return new_idx;
+    }
+    if (direction == ImGuiDir_Left)
+        return (idx > 0) ? IMSTB_TEXTEDIT_GETPREVCHARINDEX(obj, idx) : idx;
+    return IMSTB_TEXTEDIT_GETNEXTCHARINDEX(obj, idx);
+}
+
+// Mouse: cursor position under x, for a row that starts at row_start (stb layout rows end with their '\n')
+static bool InputTextHitTestRow(ImGuiInputTextState* obj, int row_start, int row_length, float x, int* out_idx)
+{
+    ImGuiContext& g = *obj->Ctx;
+    const char* line_begin;
+    const char* line_end;
+    int cursor;
+    ImTextCaretAffinity affinity;
+    if (!InputTextBidiGetLine(obj, row_start, &line_begin, &line_end) || !ImFontBidiHitTest(g.Font, g.FontSize, line_begin, line_end, x, &cursor, &affinity))
+        return false;
+    IM_UNUSED(row_length);
+    *out_idx = (int)(line_begin - obj->TextSrc) + cursor;
+    InputTextSetCaretAffinity(obj, *out_idx, affinity);
+    return true;
+}
+
+// x of the caret at position n, used for the preferred column of the up/down keys
+static bool InputTextGetCaretX(ImGuiInputTextState* obj, int row_start, int row_length, int n, float* out_x)
+{
+    ImGuiContext& g = *obj->Ctx;
+    const char* line_begin;
+    const char* line_end;
+    IM_UNUSED(row_length);
+    return InputTextBidiGetLine(obj, row_start, &line_begin, &line_end) && ImFontBidiCaretX(g.Font, g.FontSize, line_begin, line_end, (int)(obj->TextSrc + n - line_begin), InputTextGetCaretAffinity(obj, n), out_x);
+}
+
+// Left/right key with a selection: the caret goes to the end of the selection that is on that side of the screen. Returns -1 to keep the logical behavior.
+static int InputTextCollapseSelection(ImGuiInputTextState* obj, int select_start, int select_end, ImGuiDir direction)
+{
+    ImGuiContext& g = *obj->Ctx;
+    const int first = ImMin(select_start, select_end);
+    const int last = ImMax(select_start, select_end);
+    const char* line_begin;
+    const char* line_end;
+    ImVec2 spans[InputTextBidiMaxSpans];
+    if (!InputTextBidiGetLine(obj, first, &line_begin, &line_end) || obj->TextSrc + last > line_end)
+        return -1;
+    const int span_count = ImFontBidiSelectionSpans(g.Font, g.FontSize, line_begin, line_end, (int)(obj->TextSrc + first - line_begin), (int)(obj->TextSrc + last - line_begin), spans, IM_COUNTOF(spans));
+    if (span_count <= 0)
+        return -1;
+    int idx;
+    if (!InputTextHitTestRow(obj, first, 0, (direction == ImGuiDir_Left) ? spans[0].x : spans[span_count - 1].y, &idx))
+        return -1;
+    return idx;
+}
+
+// Ctrl+Left/Right: a word to the left on screen is the next word of a right-to-left line
+static int InputTextMoveWord(ImGuiInputTextState* obj, int idx, ImGuiDir direction)
+{
+    const char* line_begin;
+    const char* line_end;
+    const bool rtl = InputTextBidiGetLine(obj, idx, &line_begin, &line_end) && ImTextIsRightToLeft(line_begin, line_end);
+    return ((direction == ImGuiDir_Left) != rtl) ? STB_TEXTEDIT_MOVEWORDLEFT_IMPL(obj, idx) : STB_TEXTEDIT_MOVEWORDRIGHT_IMPL(obj, idx);
+}
+static int InputTextMoveWordLeft(ImGuiInputTextState* obj, int idx)     { return InputTextMoveWord(obj, idx, ImGuiDir_Left); }
+static int InputTextMoveWordRight(ImGuiInputTextState* obj, int idx)    { return InputTextMoveWord(obj, idx, ImGuiDir_Right); }
+
+#define STB_TEXTEDIT_MOVEWORDLEFT       InputTextMoveWordLeft           // They need to be #define for stb_textedit.h
+#define STB_TEXTEDIT_MOVEWORDRIGHT      InputTextMoveWordRight
+#define IMSTB_TEXTEDIT_MOVECURSOR(str, idx, direction)                          InputTextMoveCursor(str, idx, direction)
+#define IMSTB_TEXTEDIT_HITTEST_ROW(str, row_start, row_length, x, out_idx)      InputTextHitTestRow(str, row_start, row_length, x, out_idx)
+#define IMSTB_TEXTEDIT_CARET_X(str, row_start, row_length, n, out_x)            InputTextGetCaretX(str, row_start, row_length, n, out_x)
+#define IMSTB_TEXTEDIT_COLLAPSE_SELECTION(str, select_start, select_end, direction) InputTextCollapseSelection(str, select_start, select_end, direction)
 
 // Reimplementation of stb_textedit_move_line_start()/stb_textedit_move_line_end() which supports word-wrapping.
 static int STB_TEXTEDIT_MOVELINESTART_IMPL(ImGuiInputTextState* obj, ImStb::STB_TexteditState* state, int cursor)
@@ -4783,7 +4897,11 @@ static ImVec2 InputTextLineIndexGetPosOffset(ImGuiContext& g, ImGuiInputTextStat
     const int line_no = (it == it_begin) ? 0 : line_index->Offsets.index_from_ptr(it);
     const char* line_start = line_index->get_line_begin(buf, line_no);
     ImVec2 offset;
-    offset.x = InputTextCalcTextSize(&g, line_start, cursor_ptr, buf_end, NULL, NULL, ImDrawTextFlags_WrapKeepBlanks).x;
+    float bidi_x;
+    if (state != NULL && state->WrapWidth <= 0.0f && ImFontBidiCaretX(g.Font, g.FontSize, line_start, line_index->get_line_end(buf, line_no), (int)(cursor_ptr - line_start), InputTextGetCaretAffinity(state, cursor_n), &bidi_x))
+        offset.x = bidi_x;
+    else
+        offset.x = InputTextCalcTextSize(&g, line_start, cursor_ptr, buf_end, NULL, NULL, ImDrawTextFlags_WrapKeepBlanks).x;
     offset.y = (line_no + 1) * g.FontSize;
     return offset;
 }
@@ -5726,6 +5844,28 @@ bool ImGui::InputTextEx(const char* label, const char* hint, char* buf, int buf_
                     p_eol++;
                 const char* line_selected_begin = (text_selected_begin > p) ? text_selected_begin : p;
                 const char* line_selected_end = (text_selected_end < p_eol) ? text_selected_end : p_eol;
+
+                // Bidirectional text: the selection is made of one rectangle per span on screen
+                ImVec2 bidi_spans[InputTextBidiMaxSpans];
+                const int bidi_span_count = (!p_eol_is_wrap && state->WrapWidth <= 0.0f && line_selected_begin < line_selected_end) ? ImFontBidiSelectionSpans(g.Font, g.FontSize, p, p_eol, (int)(line_selected_begin - p), (int)(line_selected_end - p), bidi_spans, IM_COUNTOF(bidi_spans)) : -1;
+                if (bidi_span_count >= 0)
+                {
+                    const float line_y = draw_pos.y - draw_scroll.y + line_n * g.FontSize;
+                    for (int span_n = 0; span_n < bidi_span_count; span_n++)
+                    {
+                        ImRect span_rect(draw_pos.x - draw_scroll.x + bidi_spans[span_n].x, line_y + bg_offy_up, draw_pos.x - draw_scroll.x + bidi_spans[span_n].y, line_y + bg_offy_dn + g.FontSize);
+                        span_rect.ClipWith(clip_rect);
+                        draw_window->DrawList->AddRectFilled(span_rect.Min, span_rect.Max, bg_color);
+                    }
+                    if (text_selected_begin <= p_eol && text_selected_end > p_eol) // So we can see selected empty lines
+                    {
+                        const float eol_x = draw_pos.x - draw_scroll.x + CalcTextSize(p, p_eol).x;
+                        ImRect eol_rect(eol_x, line_y + bg_offy_up, eol_x + bg_eol_width, line_y + bg_offy_dn + g.FontSize);
+                        eol_rect.ClipWith(clip_rect);
+                        draw_window->DrawList->AddRectFilled(eol_rect.Min, eol_rect.Max, bg_color);
+                    }
+                    continue;
+                }
 
                 float rect_width = 0.0f;
                 if (line_selected_begin < line_selected_end)

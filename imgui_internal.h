@@ -437,6 +437,57 @@ IMGUI_API int           ImTextCountUtf8BytesFromChar(const char* in_text, const 
 IMGUI_API int           ImTextCountUtf8BytesFromStr(const ImWchar* in_text, const ImWchar* in_text_end);                        // return number of bytes to express string in UTF-8
 IMGUI_API const char*   ImTextFindPreviousUtf8Codepoint(const char* in_text_start, const char* in_p);                           // return previous UTF-8 code-point.
 IMGUI_API const char*   ImTextFindValidUtf8CodepointEnd(const char* in_text_start, const char* in_text_end, const char* in_p);  // return previous UTF-8 code-point if 'in_p' is not the end of a valid one.
+
+// Arabic and bidirectional text. Implemented in imgui_draw.cpp, see [SECTION] Arabic and bidirectional text.
+// Text that contains Arabic is shaped and reordered by ImFont::RenderText() and measured by ImFont::CalcTextSizeA(), nothing needs to be called for that.
+// The functions below are for text editing: they work on one line of text, with byte offsets relative to the start of the line, and return false (or -1) if the line has
+// no Arabic, in which case the usual left-to-right code applies.
+typedef int ImTextCaretAffinity;
+enum ImTextCaretAffinity_
+{
+    ImTextCaretAffinity_Upstream,       // The caret sits on the trailing edge of the character before the cursor. Typing continues that run of text.
+    ImTextCaretAffinity_Downstream,     // The caret sits on the leading edge of the character after the cursor.
+};
+
+struct ImTextBidiLine
+{
+    int             Begin;              // [Begin, End) in ImTextBidiBuffers::Chars
+    int             End;
+    bool            Rtl;                // Direction of the paragraph this line belongs to
+    float           Width;
+};
+
+// Scratch buffers of the Arabic shaper. Owned by ImDrawListSharedData, never keep pointers into them.
+struct ImTextBidiBuffers
+{
+    // What the user wrote, and where every character went
+    ImVector<ImWchar>           Source;         // Source characters
+    ImVector<int>               SourceOffset;   // Byte offset of every source character, plus one entry for the end of the text
+    ImVector<int>               SourceGlyph;    // Index in Chars of the glyph of every source character, -1 for characters that were dropped
+    ImVector<int>               Slots;          // Scratch
+    // What is drawn, in logical order
+    ImVector<ImWchar>           Chars;
+    ImVector<ImU8>              Levels;         // Bidi embedding level of every glyph
+    ImVector<ImU8>              Classes;        // Scratch
+    ImVector<float>             Advance;
+    // Lines and their visual order
+    ImVector<ImTextBidiLine>    Lines;
+    ImVector<int>               Order;
+    ImVector<ImU8>              OrderLevels;    // Scratch
+    ImVector<char>              Utf8;           // Scratch
+    // Caret, selection
+    ImVector<float>             GlyphX0, GlyphX1;
+    ImVector<int>               GlyphUnitCount, GlyphUnitSeen;
+    ImVector<float>             SourceX0, SourceX1;
+    ImVector<ImU8>              SourceLevel;
+    ImVector<int>               Units;          // Source characters that have a width, in visual order
+};
+
+IMGUI_API bool  ImTextIsRightToLeft(const char* begin, const char* end);                                   // Direction of a paragraph: the first strong character decides
+IMGUI_API bool  ImFontBidiCaretX(ImFont* font, float size, const char* line_begin, const char* line_end, int cursor, ImTextCaretAffinity affinity, float* out_x);
+IMGUI_API bool  ImFontBidiHitTest(ImFont* font, float size, const char* line_begin, const char* line_end, float x, int* out_cursor, ImTextCaretAffinity* out_affinity);
+IMGUI_API bool  ImFontBidiMoveCaret(ImFont* font, float size, const char* line_begin, const char* line_end, int cursor, ImTextCaretAffinity affinity, ImGuiDir direction, int* out_cursor, ImTextCaretAffinity* out_affinity); // ImGuiDir_Left/Right: on screen
+IMGUI_API int   ImFontBidiSelectionSpans(ImFont* font, float size, const char* line_begin, const char* line_end, int selection_begin, int selection_end, ImVec2* out_spans, int max_spans); // Returns the number of [x0,x1] spans
 IMGUI_API int           ImTextCountLines(const char* in_text, const char* in_text_end);                                         // return number of lines taken by text. trailing carriage return doesn't count as an extra line.
 
 // Helpers: High-level text functions (DO NOT USE!!! THIS IS A MINIMAL SUBSET OF LARGER UPCOMING CHANGES)
@@ -966,6 +1017,7 @@ struct IMGUI_API ImDrawListSharedData
     ImDrawFlags     InitialDrawFlags;           // Initial flags at the beginning of the frame (it is possible to alter flags on a per-drawlist basis afterwards)
     ImVec4          ClipRectFullscreen;         // Value for PushClipRectFullscreen()
     ImVector<ImVec2> TempBuffer;                // Temporary write buffer
+    ImTextBidiBuffers TextBidi;                 // Scratch buffers of the Arabic shaper
     ImVector<ImDrawList*> DrawLists;            // All draw lists associated to this ImDrawListSharedData
     ImGuiContext*   Context;                    // [OPTIONAL] Link to Dear ImGui context. 99% of ImDrawList/ImFontAtlas can function without an ImGui context, but this facilitate handling one legacy edge case.
 
@@ -1353,6 +1405,8 @@ struct IMGUI_API ImGuiInputTextState
     ImS8                    LastMoveDirectionLR;    // ImGuiDir_Left or ImGuiDir_Right. track last movement direction so when cursor cross over a word-wrapping boundaries we can display it on either line depending on last move.s
     int                     ReloadSelectionStart;
     int                     ReloadSelectionEnd;
+    int                     CaretAffinityCursor;    // Cursor position that 'CaretAffinity' belongs to. When the cursor moved elsewhere (typing, undo...) the affinity is stale and ignored.
+    ImS8                    CaretAffinity;          // ImTextCaretAffinity. On bidirectional text a cursor position can be drawn in two places, this tells which one.
 
     ImGuiInputTextState();
     ~ImGuiInputTextState();

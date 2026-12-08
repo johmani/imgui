@@ -472,6 +472,18 @@ static int stb_text_locate_coord(IMSTB_TEXTEDIT_STRING *str, float x, float y, i
       return n;
    }
 
+#ifdef IMSTB_TEXTEDIT_HITTEST_ROW
+   // [DEAR IMGUI] Bidirectional text: characters are not laid out in the order of the string
+   {
+      int hit_index;
+      if (IMSTB_TEXTEDIT_HITTEST_ROW(str, i, r.num_chars, x, &hit_index))
+      {
+         *out_side_on_line = 1;
+         return hit_index;
+      }
+   }
+#endif
+
    // check if it's before the beginning of the line
    if (x < r.x0)
       return i;
@@ -602,6 +614,9 @@ static void stb_textedit_find_charpos(StbFindState *find, IMSTB_TEXTEDIT_STRING 
 
    // now scan to find xpos
    find->x = r.x0;
+#ifdef IMSTB_TEXTEDIT_CARET_X
+   if (!IMSTB_TEXTEDIT_CARET_X(str, first, r.num_chars, n, &find->x)) // [DEAR IMGUI] Bidirectional text
+#endif
    for (i=0; first+i < n; i = IMSTB_TEXTEDIT_GETNEXTCHARINDEX(str, first + i) - first)
       find->x += STB_TEXTEDIT_GETWIDTH(str, first, i);
 }
@@ -857,19 +872,45 @@ retry:
       case STB_TEXTEDIT_K_LEFT:
          // if currently there's a selection, move cursor to start of selection
          if (STB_TEXT_HAS_SELECTION(state))
-            stb_textedit_move_to_first(state);
+         {
+#ifdef IMSTB_TEXTEDIT_COLLAPSE_SELECTION
+            // [DEAR IMGUI] Bidirectional text: the left end of the selection on screen
+            const int collapsed = IMSTB_TEXTEDIT_COLLAPSE_SELECTION(str, state->select_start, state->select_end, ImGuiDir_Left);
+            if (collapsed >= 0)
+               state->cursor = state->select_start = state->select_end = collapsed;
+            else
+#endif
+               stb_textedit_move_to_first(state);
+         }
          else
+#ifdef IMSTB_TEXTEDIT_MOVECURSOR
+            state->cursor = IMSTB_TEXTEDIT_MOVECURSOR(str, state->cursor, ImGuiDir_Left); // [DEAR IMGUI] Bidirectional text: moves on screen
+#else
             if (state->cursor > 0)
                state->cursor = IMSTB_TEXTEDIT_GETPREVCHARINDEX(str, state->cursor);
+#endif
          state->has_preferred_x = 0;
          break;
 
       case STB_TEXTEDIT_K_RIGHT:
          // if currently there's a selection, move cursor to end of selection
          if (STB_TEXT_HAS_SELECTION(state))
-            stb_textedit_move_to_last(str, state);
+         {
+#ifdef IMSTB_TEXTEDIT_COLLAPSE_SELECTION
+            // [DEAR IMGUI] Bidirectional text: the right end of the selection on screen
+            const int collapsed = IMSTB_TEXTEDIT_COLLAPSE_SELECTION(str, state->select_start, state->select_end, ImGuiDir_Right);
+            if (collapsed >= 0)
+               state->cursor = state->select_start = state->select_end = collapsed;
+            else
+#endif
+               stb_textedit_move_to_last(str, state);
+         }
          else
+#ifdef IMSTB_TEXTEDIT_MOVECURSOR
+            state->cursor = IMSTB_TEXTEDIT_MOVECURSOR(str, state->cursor, ImGuiDir_Right); // [DEAR IMGUI] Bidirectional text: moves on screen
+#else
             state->cursor = IMSTB_TEXTEDIT_GETNEXTCHARINDEX(str, state->cursor);
+#endif
          stb_textedit_clamp(str, state);
          state->has_preferred_x = 0;
          break;
@@ -878,8 +919,12 @@ retry:
          stb_textedit_clamp(str, state);
          stb_textedit_prep_selection_at_cursor(state);
          // move selection left
+#ifdef IMSTB_TEXTEDIT_MOVECURSOR
+         state->select_end = IMSTB_TEXTEDIT_MOVECURSOR(str, state->select_end, ImGuiDir_Left); // [DEAR IMGUI] Bidirectional text: moves on screen
+#else
          if (state->select_end > 0)
             state->select_end = IMSTB_TEXTEDIT_GETPREVCHARINDEX(str, state->select_end);
+#endif
          state->cursor = state->select_end;
          state->has_preferred_x = 0;
          break;
@@ -929,7 +974,11 @@ retry:
       case STB_TEXTEDIT_K_RIGHT | STB_TEXTEDIT_K_SHIFT:
          stb_textedit_prep_selection_at_cursor(state);
          // move selection right
+#ifdef IMSTB_TEXTEDIT_MOVECURSOR
+         state->select_end = IMSTB_TEXTEDIT_MOVECURSOR(str, state->select_end, ImGuiDir_Right); // [DEAR IMGUI] Bidirectional text: moves on screen
+#else
          state->select_end = IMSTB_TEXTEDIT_GETNEXTCHARINDEX(str, state->select_end);
+#endif
          stb_textedit_clamp(str, state);
          state->cursor = state->select_end;
          state->has_preferred_x = 0;
